@@ -6,16 +6,18 @@ Using simulations, we will explore how to visualize indirect effects when we hav
 
 # Set up workspace
 ## Load packages
-
 ```{r}
 #| output: false
 library(tidyverse)       # data manipulation and plotting
 library(glmmTMB)         # frequentist GLMMs
 library(patchwork)       # multiple plots
 library(marginaleffects) # marginal predictions
+library(ggdag)        # Draw DAGs
+library(dagitty)      # Represent DAGs
 
 set.seed(333) # set seed to reproduce the simulations exactly
 ```
+
 
 ## DAG plotting function
 
@@ -53,16 +55,16 @@ create_dag_plot <- function(labels = c("Exposure", "Mediator", "Outcome"),
   p <- ggplot() + xlim(0.2, 1.4) + ylim(0.2, 0.9) + 
     # B: Exposure -> Outcome (right, curved)
     geom_curve(aes(x = 0.81, y = 0.74, xend = 1.15, yend = 0.5), 
-               curvature = -0.28, color = arrow_color, size = 1.4, arrow = arr_closed) +
+               curvature = -0.28, color = arrow_color, linewidth = 1.4, arrow = arr_closed) +
     # C: Exposure -> Mediator (left, curved)
     geom_curve(aes(x = 0.59, y = 0.74, xend = 0.25, yend = 0.5), 
-               curvature = 0.28, color = arrow_color, size = 1.4, arrow = arr_closed) +
+               curvature = 0.28, color = arrow_color, linewidth = 1.4, arrow = arr_closed) +
     # D: Mediator -> Outcome (bottom, long curve)
     geom_curve(aes(x = 0.25, y = 0.31, xend = 1.15, yend = 0.3), 
-               curvature = 0.32, color = arrow_color, size = 1.4, arrow = arr_closed) +
+               curvature = 0.32, color = arrow_color, linewidth = 1.4, arrow = arr_closed) +
     # E: dashed indirect (Exposure -> Outcome via dashed curved line)
     geom_curve(aes(x = 0.62, y = 0.765, xend = 0.84, yend = 0.41), 
-               curvature = 1.5, color = "slategray3", size = 1.2,  arrow = arr_closed)
+               curvature = 1.5, color = "slategray3", linewidth = 1.2,  arrow = arr_closed)
   
   # Now draw boxes on top of arrows
   for(i in seq_len(nrow(boxes))){
@@ -93,10 +95,118 @@ create_dag_plot <- function(labels = c("Exposure", "Mediator", "Outcome"),
 }
 ```
 
+
 # Worked example
 
 First, we will simulate data from this DAG:
 
+```{r}
+#| code-fold: true
+#| warning: false
+#| fig-width: 6
+#| fig-height: 7
+node_colors <- c(
+  Exposure = "tomato4",
+  Mediator = "#2E8B57",
+  Outcome = "#1E90FF",
+  Confounder = "black"
+)
+
+dag_data <- dagify(
+  Exposure ~ Confounder,
+  Mediator ~ Exposure + Confounder,
+  Outcome ~ Exposure + Mediator,
+  exposure = "Exposure",
+  outcome = "Outcome",
+  coords = list(
+    x = c(Exposure = 1, Confounder = 0, Mediator = 0, Outcome = 2),
+    y = c(Exposure = 1, Confounder = 0.75, Mediator = 0, Outcome = 0)
+  )
+) |>
+  tidy_dagitty()
+
+# Shrink each edge so its arrowhead clears the destination's (rectangular)
+# label box by a fixed margin, computed in physical inches.
+# (geom_dag_edges draws edges to node centers, hiding arrowheads under boxes;
+# a uniform radial gap still looks uneven because boxes are wider than they
+# are tall, so instead we clip each edge to its box's actual rectangle
+# boundary along the edge's direction.)
+fig_w_in <- 6; fig_h_in <- 7
+margin_in <- 0.08
+label_size <- 5
+
+base_p <- ggplot() +
+  geom_label(data = dag_data$data, aes(x = x, y = y, label = name, colour = name),
+             fill = "white", fontface = "bold", size = label_size, label.size = 1) +
+  scale_colour_manual(values = node_colors, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  theme_dag()
+
+png(tempfile(), width = fig_w_in, height = fig_h_in, units = "in", res = 100)
+grid::grid.draw(ggplotGrob(base_p))
+grid::seekViewport("panel.9-7-9-7")
+panel_w_in <- grid::convertWidth(unit(1, "npc"), "in", valueOnly = TRUE)
+panel_h_in <- grid::convertHeight(unit(1, "npc"), "in", valueOnly = TRUE)
+dev.off()
+
+pp <- ggplot_build(base_p)$layout$panel_params[[1]]
+xu_per_in <- diff(pp$x.range) / panel_w_in
+yu_per_in <- diff(pp$y.range) / panel_h_in
+
+# Each label box's half-width/half-height in inches (text size + padding)
+pad_in <- 0.25 * label_size * .pt / 72.27 * 2  # label.padding default = 0.25 lines, both sides
+box_dim <- dag_data$data |>
+  distinct(name) |>
+  rowwise() |>
+  mutate(
+    gw = grid::convertWidth(grid::grobWidth(grid::textGrob(name, gp = grid::gpar(fontface = "bold", fontsize = label_size * .pt))), "in", valueOnly = TRUE),
+    gh = grid::convertHeight(grid::grobHeight(grid::textGrob(name, gp = grid::gpar(fontface = "bold", fontsize = label_size * .pt))), "in", valueOnly = TRUE),
+    half_w = gw / 2 + pad_in / 2,
+    half_h = gh / 2 + pad_in / 2
+  ) |>
+  ungroup() |>
+  select(name, half_w, half_h)
+
+# Distance from a box's center to its rectangular boundary along direction (ux, uy)
+rect_gap <- function(hw, hh, ux, uy) {
+  ax <- abs(ux); ay <- abs(uy)
+  if (ax < 1e-9) return(hh / ay)
+  if (ay < 1e-9) return(hw / ax)
+  min(hw / ax, hh / ay)
+}
+
+edges <- dag_data$data |>
+  filter(!is.na(xend)) |>
+  left_join(box_dim |> rename(to = name, to_hw = half_w, to_hh = half_h), by = "to") |>
+  left_join(box_dim |> rename(from_hw = half_w, from_hh = half_h), by = "name") |>
+  mutate(
+    dx_in = (xend - x) / xu_per_in, dy_in = (yend - y) / yu_per_in,
+    len_in = sqrt(dx_in^2 + dy_in^2),
+    ux_in = dx_in / len_in, uy_in = dy_in / len_in
+  ) |>
+  rowwise() |>
+  mutate(
+    start_gap = rect_gap(from_hw, from_hh, ux_in, uy_in) + margin_in,
+    end_gap   = rect_gap(to_hw,   to_hh,   ux_in, uy_in) + margin_in,
+    x2    = x    + ux_in * start_gap * xu_per_in,
+    y2    = y    + uy_in * start_gap * yu_per_in,
+    xend2 = xend - ux_in * end_gap   * xu_per_in,
+    yend2 = yend - uy_in * end_gap   * yu_per_in
+  ) |>
+  ungroup()
+
+ggplot() +
+  geom_segment(data = edges, aes(x = x2, y = y2, xend = xend2, yend = yend2),
+               arrow = grid::arrow(length = unit(0.3, "cm"), type = "closed"),
+               linewidth = 0.7) +
+  geom_label(data = dag_data$data, aes(x = x, y = y, label = name, colour = name),
+             fill = "white", fontface = "bold", size = 5, label.size = 1) +
+  scale_colour_manual(values = node_colors, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  theme_dag()
+```
+
+And isolate this triad:
 ```{r}
 #| code-fold: true
 #| warning: false
@@ -113,11 +223,13 @@ print(DAG_default)
 
 ```{r}
 n <- 3000 # sample size
-E <- rnorm(n, 0, 1) # define E as a Z-score
-M <- rpois(n, exp(4 + 0.1*E)) # M is a poisson variable whose link is the log function so defining the coefficients using the inverse log (exponential)
-O <- rbinom(n, size = 1, prob = plogis(-3 + 0.1*E + 0.05*M)) # O is a Bernoulli variable whose link is the logit so defining the coefficients using the inverse logit (plogis)
+C <- rnorm(n, 0, 1) # define C as a Z-score
+E <- rnorm(n, 0 - 0.1 * C, 1) # define E as a Z-score
+M <- rpois(n, exp(4 + 0.1 * E - 0.01 * C)) # M is a poisson variable whose link is the log function so defining the coefficients using the inverse log (exponential)
+O <- rbinom(n, size = 1, prob = plogis(-3 + 0.1 * E + 0.05 * M)) # O is a Bernoulli variable whose link is the logit so defining the coefficients using the inverse logit (plogis)
 
 data <- tibble(
+  C = C,
   E = E,
   M = M,
   O = O,
@@ -129,11 +241,11 @@ head(data)
 
 
 ## Models
-We need two models: one where we regress the Mediator as a function of the Exposure. A second where we regress the Outcome as a function of both the Mediator and Exposure.
-### M \~ E
+We need two models: one where we regress the Mediator as a function of the Exposure and Confounder. A second where we regress the Outcome as a function of both the Mediator and Exposure.
+### M \~ E + C
 
 ```{r}
-mM_E <- glmmTMB(M ~ E, family = poisson, data = data)
+mM_E <- glmmTMB(M ~ E + C, family = poisson, data = data)
 ```
 
 ### O \~ E + M
@@ -141,6 +253,7 @@ mM_E <- glmmTMB(M ~ E, family = poisson, data = data)
 ```{r}
 mO_EM <- glmmTMB(cbind(O, O_1) ~ E + M, family = binomial, data = data)
 ```
+
 
 ## Predictions
 
@@ -207,6 +320,7 @@ pM_E <- ggplot(data = pred_M_E) +
 
 pM_E
 ```
+
 
 ### O \~ E + M
 
@@ -360,6 +474,7 @@ pO_ME <- pO_M + geom_line(data = pred_O_ME, aes(x = M, y = estimate, color = E, 
 
 pO_ME
 ```
+
 
 ## Figure for publication
 
