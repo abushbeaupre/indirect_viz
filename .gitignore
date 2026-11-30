@@ -2,3 +2,5 @@
 /_site/
 *.xlsx
 *.rds
+
+**/*.quarto_ipynb
